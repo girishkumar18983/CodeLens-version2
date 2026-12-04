@@ -238,6 +238,123 @@ CodeBase_RAG/
 
 The repository currently defines Python `>=3.11` in `pyproject.toml`.
 
+### Google sign-in
+
+CodeLens uses Streamlit's built-in OpenID Connect support for Google sign-in. Copy
+`.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`, create a Google OAuth
+web client, and set the registered redirect URI to the same `redirect_uri` value
+(for local development: `http://localhost:8501/oauth2callback`). Keep the real
+secrets file private. Google accounts and their project/QA history are stored in
+`data/accounts.sqlite3` by default; set `CODELENS_AUTH_DB` to change its location.
+Qdrant collections created by each account are prefixed with that account's
+opaque ID. Demo and guest access remain available.
+
+### AI code refactoring
+
+Open **Refactor** to choose a Python file from an indexed repository, inspect
+function complexity and identical function bodies, and request an AI proposal
+with the configured Gemini or Groq model. CodeLens displays the explanation,
+before/after source, and unified diff. Nothing is written until you approve that
+specific preview and select **Apply approved refactor**; applying also rejects
+files that changed after analysis. Review and run the repository's regression
+tests after applying a proposal.
+
+### API Explorer
+
+Open **API Explorer** for statically detected FastAPI and Flask routes plus
+common Express route patterns. It lists HTTP methods, parameters, Pydantic request
+and response models, detected authentication dependencies, source locations, and
+links to referenced schemas or dependency functions. Results come from source
+analysis rather than generated guesses; dynamically constructed routes and
+runtime-only behavior may not be detectable.
+
+### AI repository onboarding
+
+Open **Onboard** with an indexed repository to get a cited overview, folder
+structure, entry points, execution flow, and setup guide. Follow-up questions
+use hybrid RAG retrieval and return file/line citations. Guides are stored in
+the signed-in account history and reused while the indexed source fingerprint
+matches; if relevant files change after indexing, CodeLens asks you to reindex
+before generating a refreshed guide.
+
+### Repository comparison
+
+Open **Compare** to compare any two resolvable branches, tags, or commits in an
+indexed local Git checkout. CodeLens reads the Git trees without switching the
+working tree and inspects changed blobs only, with configurable file-count and
+blob-size limits. It reports added, removed, and modified files, Python
+functions/classes and API routes, import-graph changes, declared dependencies,
+and configuration key changes. Configuration values are not displayed. GitPython
+must be installed as specified by the project requirements; comparisons are
+limited to references already present in the local checkout.
+
+### AI debugging assistant
+
+Open **Debug** with a repository mounted, paste a stack trace, error, or failing
+test, and optionally add reproduction context. The assistant prioritizes exact
+traceback paths and symbol matches, then uses hybrid RAG retrieval for additional
+evidence. It reports cited probable causes, alternatives, model-estimated
+confidence, and source-grounded unified diff previews. Debug patches are preview
+only and are never written to repository files.
+
+### Repository search
+
+Open **Search** with a repository mounted to search by hybrid semantic/keyword
+ranking, semantic similarity, keywords, or exact function/class symbol. Filters
+cover file extension, directory prefix, language, symbol, and exact file path.
+Results include ranked snippets with file and line references. Reindexing uses
+stable chunk IDs and content/metadata fingerprints to skip embeddings for
+unchanged chunks and remove stale chunks for the same indexed repository.
+
+### Repository code quality
+
+Open **Quality** and scan an indexed repository to view Python file counts,
+lines, cyclomatic complexity, identical function bodies, parse errors, and
+file-level metrics. A root `coverage.xml` and an installed Ruff executable are
+used when available; missing reports or tools are shown as unavailable rather
+than estimated. The maintainability proxy and technical-debt minutes are
+heuristics, not measured quality or remediation time. Save snapshots to track
+measured complexity/duplication and estimated maintainability trends per
+repository.
+
+### Repository health monitoring
+
+Open **Health** and run a repository scan to save an account-scoped health
+report. It compares dependency manifests against the previous report, checks
+the saved index fingerprint, reads available JUnit test reports, measures
+source quality, and shows suggestions and historical summaries. Registry-backed
+outdated-package and advisory checks are opt-in and use installed `npm` and
+`pip-audit` tools; they may contact package registries. Running pytest is a
+separate opt-in because it executes the repository's tests. No scheduled jobs
+or continuous LLM calls are used. Quality trends use snapshots saved from the
+Repository Quality page.
+
+### Engineering report export
+
+Open **Reports**, select a repository and report sections, then build a preview
+to download Markdown or PDF. Reports combine existing onboarding, comparison,
+health, quality, API, debugging, refactoring, and saved Q&A results when
+available; they do not rerun analyses or request new LLM output. Each report
+includes a UTC generation timestamp, current local Git commit when available,
+and source paths or line references carried by the original analyses. Missing
+analysis sections are identified in the report.
+
+### Subscription usage and plans
+
+**Usage & Plans** displays Free, Pro, and Team limits, account-level AI request
+and token usage, indexed repository count, and indexed source bytes. LLM usage
+is metered from provider token metadata where available and otherwise recorded
+as an estimate. Quotas are reserved transactionally before each AI call and
+repository indexing, so simultaneous requests cannot bypass the configured
+limits. Advanced AI workflows require Pro or Team; existing guests remain on
+Free. The REST API uses a shared `api` service account because its current
+endpoints do not authenticate individual callers.
+
+No payment processor is included. Deployments can configure
+`CODELENS_BILLING_ADAPTER=module.path:factory` with a real provider adapter
+implementing `create_checkout_url(user_id=..., plan=...)`; verified provider
+events can apply plan changes through the `set_account_plan` hook.
+
 ---
 
 ##  Example Questions

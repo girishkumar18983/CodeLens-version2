@@ -4,6 +4,7 @@ venv/
 
 # Environment variables
 .env
+/.streamlit/secrets.toml
 
 # Python
 __pycache__/

@@ -1,4 +1,12 @@
 from pathlib import Path
+import hashlib
+import json
+
+
+def chunk_fingerprint(chunk):
+    """Stable content-and-metadata identity used to skip unchanged embeddings."""
+    encoded = chunk["content"] + json.dumps(chunk["metadata"], sort_keys=True)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 class CodeChunker:
     def __init__(self, max_lines: int = 60, line_overlap: int = 10):
@@ -12,15 +20,26 @@ class CodeChunker:
             code_elements = file.get("code")
 
             if code_elements:
+                file_path = Path(file["path"])
+                directory = file_path.parent.as_posix()
+                directories = []
+                current = Path()
+                for part in file_path.parent.parts:
+                    current = current / part
+                    directories.append(current.as_posix())
                 for index, element in enumerate(code_elements):
                     chunk = {
                         "chunk_id": f"{file['path']}::{element['type']}::{index}",
                         "content": element["content"],
                         "metadata": {
                             "file_path": file["path"],
+                            "file_ext": file_path.suffix.lower(),
+                            "directory": directory if directory != "." else "",
+                            "directories": directories,
                             "language": file.get("language", "text"),
                             "type": element["type"],
                             "name": element["name"],
+                            "symbol": element["name"] if element["type"] in ("function", "class") else "",
                             "start_line": element["start_line"],
                             "end_line": element["end_line"],
                         }
@@ -42,6 +61,13 @@ class CodeChunker:
         total_lines = len(lines)
         file_name = Path(file["path"]).name
         language = file.get("language", "text")
+        file_path = Path(file["path"])
+        directory = file_path.parent.as_posix()
+        directories = []
+        current = Path()
+        for part in file_path.parent.parts:
+            current = current / part
+            directories.append(current.as_posix())
 
         if total_lines <= self.max_lines:
             return [{
@@ -49,6 +75,9 @@ class CodeChunker:
                 "content": content,
                 "metadata": {
                     "file_path": file["path"],
+                    "file_ext": file_path.suffix.lower(),
+                    "directory": directory if directory != "." else "",
+                    "directories": directories,
                     "language": language,
                     "type": "file",
                     "name": file_name,
@@ -69,6 +98,9 @@ class CodeChunker:
                 "content": chunk_content,
                 "metadata": {
                     "file_path": file["path"],
+                    "file_ext": file_path.suffix.lower(),
+                    "directory": directory if directory != "." else "",
+                    "directories": directories,
                     "language": language,
                     "type": "block",
                     "name": f"{file_name}:{start + 1}-{end}",

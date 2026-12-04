@@ -2,6 +2,7 @@ from pathlib import Path
 from ingestion.github_loader import GitHubLoader
 from ingestion.repository import RepositoryScanner
 from ingestion.chunker import CodeChunker
+from ingestion.fingerprint import repository_snapshot
 
 
 class IngestionPipeline:
@@ -25,6 +26,7 @@ class IngestionPipeline:
         # 2. Scan repository
         # -----------------------------------------
         files = self.scanner.scan(repository_path)
+        fingerprint = repository_snapshot(repository_path, files)
 
         # -----------------------------------------
         # 3. Create code chunks
@@ -35,4 +37,7 @@ class IngestionPipeline:
             "repository_path": repository_path,
             "files": files,
             "chunks": chunks,
+            "source_fingerprint": fingerprint["fingerprint"],
+            "source_stat_token": fingerprint["stat_token"],
+            "fingerprint_complete": fingerprint["complete"],
         }

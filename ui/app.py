@@ -1,7 +1,9 @@
 import os
 import sys
 import json
+import hashlib
 import datetime
+import uuid
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -13,9 +15,10 @@ import streamlit as st
 load_dotenv(override=True)
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-HISTORY_FILE = PROJECT_ROOT / "data" / "history.json"
-HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-AUTH_FILE = PROJECT_ROOT / "data" / "auth_profile.json"
+from auth import collection_prefix, local_user, load_history as load_user_history, save_history as save_user_history, save_profile, upsert_user
+from subscription.service import measure_repository_source_bytes, sync_repository_usage, usage_summary
+from refactoring.service import analyze_python, apply_approved_change, make_prompt, replace_selection, scoped_file, unified_preview, RefactoringError
+from quality_dashboard.service import scan_repository
 
 # ── Cached Resources (loaded ONCE per process) ────────────────────────────────
 @st.cache_resource(show_spinner="Connecting to vector store...")
@@ -659,35 +662,21 @@ code {
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# AUTHENTICATION & SINGLE PROFILE PERSISTENCE
+# AUTHENTICATION
 # ══════════════════════════════════════════════════════════════════════════════
 DEFAULT_DEMO_USER = {
     "email": "demo@codelens.ai",
-    "password": "codelens-demo",
     "name": "Demo Engineer",
     "role": "Lead Architect",
     "user_type": "demo",
     "is_guest": False,
-    "remember_me": True
 }
 
-def load_auth_profile():
-    if AUTH_FILE.exists():
-        try:
-            return json.loads(AUTH_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return None
-
-def save_auth_profile(profile_data):
-    AUTH_FILE.write_text(json.dumps(profile_data, indent=2), encoding="utf-8")
-
-def clear_auth_profile():
-    if AUTH_FILE.exists():
-        try:
-            AUTH_FILE.unlink()
-        except Exception:
-            pass
+def google_login_configured():
+    try:
+        return bool(st.secrets.get("auth", {}).get("client_id"))
+    except Exception:
+        return False
 
 def get_user_initials(name_or_email):
     if not name_or_email:
@@ -699,15 +688,20 @@ def get_user_initials(name_or_email):
     return name[:2].upper() if len(name) >= 2 else (name + "X")[:2].upper()
 
 
-# Initialize Authentication State
-saved_profile = load_auth_profile()
-if "authenticated" not in st.session_state:
-    if saved_profile and saved_profile.get("remember_me"):
+# Streamlit OIDC validates Google's response and maintains the login cookie.
+if getattr(st.user, "is_logged_in", False):
+    subject = st.user.get("sub")
+    if subject:
+        oidc_profile = upsert_user("google", subject, st.user.get("email", ""),
+                                   st.user.get("name", "Google user"))
+        previous = st.session_state.get("user") or {}
+        if previous.get("id") != oidc_profile["id"]:
+            st.session_state.clear()
         st.session_state.authenticated = True
-        st.session_state.user = saved_profile
-    else:
-        st.session_state.authenticated = False
-        st.session_state.user = None
+        st.session_state.user = oidc_profile
+if "authenticated" not in st.session_state:
+    st.session_state.authenticated = False
+    st.session_state.user = None
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -726,7 +720,7 @@ if not st.session_state.get("authenticated", False):
             Access Codebase Intelligence
         </h1>
         <p style='color: #64748b; font-size: 0.95rem; margin: 0;'>
-            Sign in with your email and password, launch instant Demo access, or explore as Guest. Your single profile and login details can be saved locally.
+            Sign in with Google, launch instant Demo access, or explore as Guest.
         </p>
     </div>
     """, unsafe_allow_html=True)
@@ -745,7 +739,6 @@ if not st.session_state.get("authenticated", False):
             </div>
             <div style='font-size: 0.82rem; color: #475569; margin: 0.5rem 0 0.8rem; line-height: 1.6;'>
                 Email: <code style='color:#0f172a;'>demo@codelens.ai</code><br>
-                Password: <code style='color:#0f172a;'>codelens-demo</code><br>
                 Role: <b>Lead Architect</b>
             </div>
         </div>
@@ -753,8 +746,7 @@ if not st.session_state.get("authenticated", False):
 
         if st.button("Instant Demo Sign In", key="btn_instant_demo", use_container_width=True):
             st.session_state.authenticated = True
-            st.session_state.user = DEFAULT_DEMO_USER.copy()
-            save_auth_profile(DEFAULT_DEMO_USER)
+            st.session_state.user = local_user("demo", DEFAULT_DEMO_USER["email"], DEFAULT_DEMO_USER["name"], DEFAULT_DEMO_USER["role"], "demo")
             st.rerun()
 
         st.markdown("<div style='height: 0.8rem;'></div>", unsafe_allow_html=True)
@@ -773,68 +765,19 @@ if not st.session_state.get("authenticated", False):
         """, unsafe_allow_html=True)
 
         if st.button("Continue as Guest", key="btn_guest_access", use_container_width=True, type="secondary"):
-            guest_user = {
-                "email": "guest@codelens.ai",
-                "password": "",
-                "name": "Guest Explorer",
-                "role": "Guest Sandbox",
-                "user_type": "guest",
-                "is_guest": True,
-                "remember_me": False
-            }
+            guest_id = st.session_state.setdefault("guest_id", uuid.uuid4().hex)
+            guest_user = local_user(guest_id, "guest@codelens.ai", "Guest Explorer", "Guest Sandbox", "guest")
             st.session_state.authenticated = True
             st.session_state.user = guest_user
             st.rerun()
 
     with auth_r:
-        st.markdown("<div class='sec-title'>Credential Sign In & Profile Setup</div>", unsafe_allow_html=True)
+        st.markdown("<div class='sec-title'>Sign in securely with Google</div>", unsafe_allow_html=True)
         st.markdown("<div class='bento-card'>", unsafe_allow_html=True)
-
-        init_email = saved_profile.get("email", "") if saved_profile else ""
-        init_pass = saved_profile.get("password", "") if (saved_profile and saved_profile.get("remember_me")) else ""
-        init_name = saved_profile.get("name", "") if saved_profile else ""
-
-        with st.form("auth_login_form", clear_on_submit=False):
-            f_email = st.text_input("Email Address", value=init_email, placeholder="engineer@organization.com")
-            f_pass = st.text_input("Password", value=init_pass, type="password", placeholder="Enter your password")
-            f_name = st.text_input("Display Name (for your single profile)", value=init_name, placeholder="Your Name or Alias")
-            f_remember = st.checkbox("Remember login details and single profile on this device", value=True)
-
-            st.markdown("<div style='height: 0.6rem;'></div>", unsafe_allow_html=True)
-            submitted_login = st.form_submit_button("Sign In / Save Profile", use_container_width=True)
-
-        if submitted_login:
-            if not f_email.strip() or not f_pass.strip():
-                st.warning("Please provide both email and password to proceed.")
-            else:
-                email_clean = f_email.strip()
-                pass_clean = f_pass.strip()
-
-                # Check if matches demo credentials
-                if email_clean.lower() == "demo@codelens.ai" and pass_clean == "codelens-demo":
-                    profile = DEFAULT_DEMO_USER.copy()
-                    profile["remember_me"] = f_remember
-                else:
-                    name_clean = f_name.strip() or email_clean.split("@")[0].capitalize()
-                    profile = {
-                        "email": email_clean,
-                        "password": pass_clean,
-                        "name": name_clean,
-                        "role": "Software Engineer",
-                        "user_type": "member",
-                        "is_guest": False,
-                        "remember_me": f_remember,
-                        "last_login": datetime.datetime.now().strftime("%b %d, %Y %H:%M")
-                    }
-
-                if f_remember:
-                    save_auth_profile(profile)
-                else:
-                    clear_auth_profile()
-
-                st.session_state.authenticated = True
-                st.session_state.user = profile
-                st.rerun()
+        if google_login_configured():
+            st.button("Continue with Google", use_container_width=True, on_click=st.login)
+        else:
+            st.info("Google sign-in needs the OAuth settings in .streamlit/secrets.toml. Guest and demo access remain available.")
 
         st.markdown("</div>", unsafe_allow_html=True)
 
@@ -845,24 +788,20 @@ if not st.session_state.get("authenticated", False):
 # ══════════════════════════════════════════════════════════════════════════════
 # HISTORY HELPERS
 # ══════════════════════════════════════════════════════════════════════════════
-def load_history():
-    if HISTORY_FILE.exists():
-        try:
-            return json.loads(HISTORY_FILE.read_text())
-        except Exception:
-            pass
-    return {"projects": [], "qa": []}
-
 def save_history(h):
-    HISTORY_FILE.write_text(json.dumps(h, indent=2))
+    save_user_history(st.session_state.user["id"], h)
 
-def add_project(h, repo, coll, files, chunks):
+def add_project(h, repo, coll, files, chunks, repository_path=None, source_fingerprint=None, source_stat_token=None, storage_bytes=0):
     entry = {
         "id": datetime.datetime.now().isoformat(),
         "repo": repo,
         "collection": coll,
         "files": files,
         "chunks": chunks,
+        "repository_path": repository_path,
+        "source_fingerprint": source_fingerprint,
+        "source_stat_token": source_stat_token,
+        "storage_bytes": storage_bytes,
         "date": datetime.datetime.now().strftime("%b %d, %Y %H:%M"),
         "ts": datetime.datetime.now().timestamp()
     }
@@ -887,11 +826,11 @@ def add_qa(h, coll, question, answer):
 # ══════════════════════════════════════════════════════════════════════════════
 # SESSION STATE (AUTHENTICATED SESSION)
 # ══════════════════════════════════════════════════════════════════════════════
-PAGES = ["Dashboard", "Index", "Ask", "History", "Settings", "About"]
+PAGES = ["Dashboard", "Index", "Ask", "Search", "API Explorer", "Compare", "Onboard", "Debug", "Quality", "Health", "Refactor", "Reports", "Usage & Plans", "History", "Settings", "About"]
 
 defaults = {
     "page": "Dashboard",
-    "history": load_history(),
+    "history": load_user_history(st.session_state.user["id"]),
     "chat": [],
     "collection": None,
     "dark_code": False,
@@ -937,7 +876,8 @@ GROQ_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", 
 
 try:
     _store = QdrantStore(client=_client)
-    COLLECTIONS = _store.list_collections()
+    _owner_prefix = collection_prefix(st.session_state.user["id"])
+    COLLECTIONS = [name for name in _store.list_collections() if name.startswith(_owner_prefix)]
 except Exception:
     COLLECTIONS = []
 
@@ -987,8 +927,11 @@ with st.sidebar:
         st.markdown(f"<div style='padding-top:0.3rem;'><span class='chip-pill' style='font-size:0.62rem; padding:0.18rem 0.45rem;'>{u_badge}</span></div>", unsafe_allow_html=True)
     with prof_col2:
         if st.button("Sign Out", key="sb_btn_signout", use_container_width=True):
+            if st.session_state.user.get("provider") == "google":
+                st.logout()
             st.session_state.authenticated = False
             st.session_state.user = None
+            st.session_state.clear()
             st.rerun()
 
     st.markdown("<div style='height:0.5rem'></div>", unsafe_allow_html=True)
@@ -1056,6 +999,19 @@ with st.sidebar:
 # TOP COMMAND BAR & NICHE ASYMMETRIC HEADER
 # ══════════════════════════════════════════════════════════════════════════════
 page = SS.page
+
+from subscription.service import FeatureUnavailable, require_feature
+_premium_pages = {"Onboard": "onboarding", "Compare": "comparison", "Debug": "debug", "Refactor": "refactor"}
+if page in _premium_pages:
+    try:
+        require_feature(SS.user["id"], _premium_pages[page])
+    except FeatureUnavailable as exc:
+        st.warning(str(exc))
+        st.caption("Your repository data and current plan limits are available under Usage & Plans.")
+        if st.button("View plans and usage", key="premium_page_upgrade"):
+            SS.page = "Usage & Plans"
+            st.rerun()
+        st.stop()
 
 top_c1, top_c2, top_c3 = st.columns([1.2, 5.8, 3])
 with top_c1:
@@ -1338,21 +1294,29 @@ elif page == "Index":
             if not repo_input.strip():
                 st.warning("Please specify a valid repository URL or local directory path.")
             else:
-                target = sanitize_collection_name(col_name.strip() or auto_name or "codebase")
+                target = _owner_prefix + sanitize_collection_name(col_name.strip() or auto_name or "codebase")
                 bar = st.progress(0, text="Initializing clone and AST engine...")
                 try:
                     bar.progress(15, text="Cloning and scanning filesystem...")
-                    indexer = RepositoryIndexer(collection_name=target, client=_client)
+                    for existing_project in H.get("projects", []):
+                        existing_path = Path(existing_project.get("repository_path") or "")
+                        existing_bytes = existing_project.get("storage_bytes", 0)
+                        if not existing_bytes:
+                            existing_bytes = measure_repository_source_bytes(existing_path)
+                        sync_repository_usage(SS.user["id"], existing_project["collection"], existing_bytes)
+                    indexer = RepositoryIndexer(collection_name=target, client=_client, user_id=SS.user["id"])
                     bar.progress(35, text="Parsing AST grammar and segmenting code chunks...")
                     result = indexer.index_repository(repo_input.strip(), recreate_collection=recreate)
                     bar.progress(80, text="Generating embeddings and pushing to Qdrant...")
                     SS.collection = target
                     SS.chat = []
-                    add_project(H, repo_input.strip(), target, result["files"], result["chunks"])
+                    add_project(H, repo_input.strip(), target, result["files"], result["chunks"],
+                                result["repository_path"], result.get("source_fingerprint"), result.get("source_stat_token"),
+                                result.get("storage_bytes", 0))
                     bar.progress(100, text="Knowledge Ingestion Complete!")
 
                     st.markdown("<div style='height:0.8rem'></div>", unsafe_allow_html=True)
-                    st.success(f"Indexed {target} into vector memory successfully.")
+                    st.success(f"Indexed {target}: {result.get('updated_chunks', result['chunks'])} new or changed chunks, {result.get('removed_chunks', 0)} stale chunks removed.")
 
                     # Ingestion Telemetry Bento
                     st.markdown(f"""
@@ -1362,7 +1326,7 @@ elif page == "Index":
                             <div class='stat-tile-lbl'>Files Scanned</div>
                         </div>
                         <div class='stat-tile' style='padding:0.9rem;'>
-                            <div class='stat-tile-num cyan' style='font-size:1.6rem;'>{result["chunks"]}</div>
+                            <div class='stat-tile-num cyan' style='font-size:1.6rem;'>{result.get("updated_chunks", result["chunks"])}</div>
                             <div class='stat-tile-lbl'>Chunks Embedded</div>
                         </div>
                         <div class='stat-tile' style='padding:0.9rem;'>
@@ -1555,7 +1519,7 @@ elif page == "Ask":
 
                 f_c1, f_c2 = st.columns([5, 1])
                 with f_c1:
-                    st.caption("Press Enter or click Submit to query dense vector store and generate cited answer.")
+                    st.caption("Press Enter or click Submit to run hybrid semantic and keyword retrieval, then generate a cited answer.")
                 with f_c2:
                     submitted = st.form_submit_button("Ask ->", use_container_width=True)
 
@@ -1572,7 +1536,8 @@ elif page == "Ask":
                                 collection_name=SS.collection,
                                 model=model,
                                 provider=provider.lower(),
-                                client=_client
+                                client=_client,
+                                user_id=SS.user["id"],
                             )
                             res = rag.answer(question=q_text, top_k=int(top_k))
                             SS.top_k = int(top_k)
@@ -1585,6 +1550,1076 @@ elif page == "Ask":
                             with st.expander("Details"):
                                 import traceback
                                 st.code(traceback.format_exc())
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# STATIC API EXPLORER
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "API Explorer":
+    from api_explorer.service import scan_api_repository
+
+    st.markdown("## API Explorer")
+    st.caption("Static route and schema discovery. FastAPI, Flask, and Express patterns are recognized; dynamic route construction and runtime behavior may not be visible statically.")
+    projects = []
+    for project_item in H.get("projects", []):
+        candidate = Path(project_item.get("repository_path") or project_item.get("repo", ""))
+        if not candidate.is_dir():
+            repo_name = Path(project_item.get("repo", "").rstrip("/")).name.removesuffix(".git")
+            fallback = PROJECT_ROOT / "data" / "repositories" / repo_name
+            candidate = fallback if fallback.is_dir() else candidate
+        if candidate.is_dir():
+            projects.append((project_item, candidate.resolve()))
+    if not projects:
+        st.info("Index a repository first to browse its local API source.")
+    else:
+        project_labels = {f"{item['repo']} · {item['collection']}": (item, root) for item, root in projects}
+        selected_project = st.selectbox("Repository", list(project_labels), key="api_explorer_project")
+        project, repo_root = project_labels[selected_project]
+        if st.button("Scan API routes and schemas", type="primary", key="api_explorer_scan"):
+            with st.spinner("Parsing source files for route declarations, schemas, and dependencies..."):
+                try:
+                    st.session_state["api_explorer_report"] = {
+                        "collection": project["collection"],
+                        "report": scan_api_repository(repo_root),
+                    }
+                except Exception as exc:
+                    st.error(f"API scan failed: {exc}")
+
+        saved_api = st.session_state.get("api_explorer_report")
+        report = saved_api["report"] if saved_api and saved_api["collection"] == project["collection"] else None
+        if report:
+            frameworks = ", ".join(report["frameworks"]) or "No supported framework detected"
+            st.caption(f"Detected frameworks: {frameworks} · Static analysis · {report['files_scanned']} source files scanned")
+            if report["skipped_files"]:
+                st.warning(f"Skipped {len(report['skipped_files'])} files because of size or scan limits.")
+            if report["parse_errors"]:
+                with st.expander(f"Files that could not be parsed ({len(report['parse_errors'])})"):
+                    st.dataframe(report["parse_errors"], use_container_width=True, hide_index=True)
+
+            method_options = sorted({route["method"] for route in report["routes"]})
+            control_cols = st.columns([2, 1, 1])
+            with control_cols[0]:
+                api_search = st.text_input("Search path, operation, parameter, schema, or dependency", key="api_explorer_search")
+            with control_cols[1]:
+                selected_methods = st.multiselect("HTTP methods", method_options, default=method_options, key="api_explorer_methods")
+            with control_cols[2]:
+                auth_filter = st.selectbox("Authentication", ["All", "Required", "Not detected"], key="api_explorer_auth")
+
+            lowered_search = api_search.strip().lower()
+            routes = []
+            for route in report["routes"]:
+                if selected_methods and route["method"] not in selected_methods:
+                    continue
+                if auth_filter == "Required" and not route["authentication_required"]:
+                    continue
+                if auth_filter == "Not detected" and route["authentication_required"]:
+                    continue
+                haystack = " ".join([
+                    route["framework"], route["method"], route["path"], route["name"], route["file_path"],
+                    " ".join(f"{item['name']} {item['type']} {item['location']}" for item in route["parameters"]),
+                    " ".join(item["name"] for item in route["request_models"] + route["response_models"]),
+                    " ".join(route["dependencies"]), " ".join(route["dependency_modules"]),
+                    route.get("response_model") or "", str(route.get("status_code") or ""),
+                ]).lower()
+                if lowered_search and lowered_search not in haystack:
+                    continue
+                routes.append(route)
+
+            st.markdown(f"### Endpoints ({len(routes)} of {report['route_count']})")
+            if not routes:
+                st.info("No endpoints match these filters. Try another search or rescan the repository.")
+            for route in routes:
+                security = "Auth detected" if route["authentication_required"] else "No auth dependency detected"
+                with st.expander(f"{route['method']} {route['path']} · {route['file_path']}:{route['line']} · {security}"):
+                    st.markdown(f"**Operation:** `{route['name'] or 'anonymous handler'}` · **Framework:** {route['framework']} · **Status:** {route.get('status_code') or 'not statically known'}")
+                    st.markdown(f"**Authentication:** {'Required dependency detected' if route['authentication_required'] else 'No recognized authentication dependency detected'}")
+                    if route["parameters"]:
+                        st.markdown("**Parameters**")
+                        st.dataframe(route["parameters"], use_container_width=True, hide_index=True)
+                    else:
+                        st.caption("No parameters detected statically.")
+                    for schema_group, label in ((route["request_models"], "Request schemas"),
+                                                (route["response_models"], "Response schemas")):
+                        if schema_group:
+                            st.markdown(f"**{label}**")
+                            for schema in schema_group:
+                                st.markdown(f"`{schema['name']}` — {schema['file_path']}:{schema['line']}")
+                                if schema["fields"]:
+                                    st.dataframe(schema["fields"], use_container_width=True, hide_index=True)
+                    if route.get("response_model"):
+                        st.markdown(f"**Declared response:** `{route['response_model']}`")
+                    if route["dependencies"]:
+                        st.markdown("**Route dependencies**")
+                        st.write(", ".join(route["dependencies"]))
+                    if route["dependency_modules"]:
+                        st.caption("Imported dependency modules: " + ", ".join(route["dependency_modules"]))
+                    if route["dependency_links"]:
+                        st.markdown("**Dependency links**")
+                        st.dataframe(route["dependency_links"], use_container_width=True, hide_index=True)
+
+            with st.expander(f"Schemas and request models ({len(report['models'])})"):
+                for schema in report["models"]:
+                    st.markdown(f"**{schema['name']}** · {schema['file_path']}:{schema['line']}")
+                    if schema["fields"]:
+                        st.dataframe(schema["fields"], use_container_width=True, hide_index=True)
+            if not report["routes"]:
+                st.info("No supported static route declarations were detected in this repository.")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AI REPOSITORY ONBOARDING ASSISTANT
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "Onboard":
+    from ingestion.fingerprint import repository_snapshot, repository_stat_token
+    from onboarding.service import build_onboarding_guide
+
+    st.markdown("## AI Repository Onboarding Assistant")
+    st.caption("Get a cited project overview, folder guide, entry points, execution flow, and setup steps. Guides are cached against repository source changes.")
+    projects = []
+    for project_item in H.get("projects", []):
+        candidate = Path(project_item.get("repository_path") or project_item.get("repo", ""))
+        if not candidate.is_dir():
+            repo_name = Path(project_item.get("repo", "").rstrip("/")).name.removesuffix(".git")
+            fallback = PROJECT_ROOT / "data" / "repositories" / repo_name
+            candidate = fallback if fallback.is_dir() else candidate
+        if candidate.is_dir():
+            projects.append((project_item, candidate.resolve()))
+
+    if not projects:
+        st.info("Index a repository first to create an onboarding guide.")
+    else:
+        project_labels = {f"{item['repo']} · {item['collection']}": (item, root) for item, root in projects}
+        selected_project = st.selectbox("Repository", list(project_labels), key="onboard_project")
+        project, repo_root = project_labels[selected_project]
+        H.setdefault("onboarding_cache", {})
+        cached = H["onboarding_cache"].get(project["collection"])
+        try:
+            stat_token, source_file_count = repository_stat_token(repo_root)
+            if cached and cached.get("stat_token") == stat_token and cached.get("fingerprint"):
+                snapshot = {"fingerprint": cached["fingerprint"], "stat_token": stat_token, "complete": True}
+            else:
+                snapshot = repository_snapshot(repo_root)
+        except Exception as exc:
+            snapshot = {"fingerprint": None, "stat_token": None, "complete": False}
+            st.error(f"Could not inspect repository files: {exc}")
+
+        indexed_fingerprint = project.get("source_fingerprint")
+        stale_index = bool(indexed_fingerprint and snapshot["fingerprint"] and indexed_fingerprint != snapshot["fingerprint"])
+        if stale_index:
+            st.warning("Relevant source or setup files changed since this repository was indexed. Reindex it before generating a guide so its citations match the current files.")
+            if st.button("Go to repository indexing", key="onboard_reindex"):
+                SS.page = "Index"
+                st.rerun()
+        elif not snapshot["complete"]:
+            st.warning("The repository is too large or some files could not be read, so CodeLens cannot verify the guide cache safely.")
+        elif not indexed_fingerprint:
+            st.info("This index predates source fingerprints. Reindex once to verify that its stored code matches the current checkout.")
+
+        guide = None
+        if (not stale_index and snapshot["complete"] and cached
+                and cached.get("fingerprint") == snapshot["fingerprint"]):
+            guide = cached.get("guide")
+            if cached.get("stat_token") != snapshot["stat_token"]:
+                cached["stat_token"] = snapshot["stat_token"]
+                H["onboarding_cache"][project["collection"]] = cached
+                save_history(H)
+            st.caption(f"Using cached guide · generated {cached.get('generated_at', 'previously')}")
+
+        if not guide and not stale_index and snapshot["complete"]:
+            provider = st.selectbox("Guide generation model", ["Gemini", "Groq"], key="onboard_provider")
+            models = GEMINI_MODELS if provider == "Gemini" else GROQ_MODELS
+            default_model = os.getenv("GEMINI_MODEL", GEMINI_MODELS[0]) if provider == "Gemini" else os.getenv("GROQ_MODEL", GROQ_MODELS[0])
+            model = st.selectbox("Model", models, index=models.index(default_model) if default_model in models else 0, key="onboard_model")
+            if st.button("Generate onboarding guide", type="primary", key="onboard_generate"):
+                key_available = bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")) if provider == "Gemini" else bool(os.getenv("GROQ_API_KEY"))
+                if not key_available:
+                    st.error(f"Configure the {provider} API key in `.env` before generating the guide.")
+                else:
+                    with st.spinner("Gathering indexed code evidence and preparing the project guide..."):
+                        try:
+                            pipeline = RAGPipeline(collection_name=project["collection"], model=model,
+                                                   provider=provider.lower(), client=_client,
+                                                   user_id=SS.user["id"])
+                            guide = build_onboarding_guide(pipeline, repo_root)
+                            if guide:
+                                cache_entry = {
+                                    "fingerprint": snapshot["fingerprint"],
+                                    "stat_token": snapshot["stat_token"],
+                                    "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                                    "model": f"{provider} · {model}",
+                                    "guide": guide,
+                                }
+                                H["onboarding_cache"][project["collection"]] = cache_entry
+                                save_history(H)
+                        except Exception as exc:
+                            st.error(f"Could not generate the onboarding guide: {exc}")
+
+        if guide:
+            st.markdown("### Project overview")
+            st.write(guide.get("project_overview", {}).get("text", ""))
+            st.caption("Evidence: " + ", ".join(guide.get("project_overview", {}).get("evidence", [])))
+            guide_tabs = st.tabs(["Folder structure", "Entry points", "Execution flow", "Setup"])
+            with guide_tabs[0]:
+                st.code("\n".join(guide.get("folder_tree", [])), language="text")
+                for item in guide.get("folders", []):
+                    st.markdown(f"**{item.get('path', '')}** — {item.get('purpose', '')} "
+                                f"(evidence: {', '.join(item.get('evidence', []))})")
+            with guide_tabs[1]:
+                if not guide.get("entry_points"):
+                    st.info("No entry point could be verified from the retrieved evidence.")
+                for item in guide.get("entry_points", []):
+                    st.markdown(f"**{item.get('path', '')}** — {item.get('role', '')} "
+                                f"(evidence: {', '.join(item.get('evidence', []))})")
+            with guide_tabs[2]:
+                for index, item in enumerate(guide.get("execution_flow", []), start=1):
+                    st.markdown(f"{index}. {item.get('step', '')} "
+                                f"(evidence: {', '.join(item.get('evidence', []))})")
+            with guide_tabs[3]:
+                for item in guide.get("setup_instructions", []):
+                    st.markdown(f"- {item.get('step', '')} (evidence: {', '.join(item.get('evidence', []))})")
+
+            with st.expander(f"Cited source snippets ({len(guide.get('sources', []))})"):
+                for source in guide.get("sources", []):
+                    st.markdown(f"**[{source['id']}] {source['file_path']}:{source['start_line']}-{source['end_line']}** · {source.get('type', '')}")
+                    st.code(source.get("content", ""), language=Path(source["file_path"]).suffix.lstrip(".") or "text")
+
+            st.markdown("### Ask about an unfamiliar module")
+            with st.form("onboard_question_form"):
+                onboarding_question = st.text_input("Question", placeholder="How does the ingestion pipeline decide which files to index?")
+                qa_provider = st.selectbox("Answer model", ["Gemini", "Groq"], key="onboard_qa_provider")
+                qa_models = GEMINI_MODELS if qa_provider == "Gemini" else GROQ_MODELS
+                qa_default = os.getenv("GEMINI_MODEL", GEMINI_MODELS[0]) if qa_provider == "Gemini" else os.getenv("GROQ_MODEL", GROQ_MODELS[0])
+                qa_model = st.selectbox("Answer model version", qa_models,
+                                        index=qa_models.index(qa_default) if qa_default in qa_models else 0,
+                                        key="onboard_qa_model")
+                ask_onboarding = st.form_submit_button("Ask repository", type="primary")
+            if ask_onboarding and onboarding_question.strip():
+                qa_key_available = bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")) if qa_provider == "Gemini" else bool(os.getenv("GROQ_API_KEY"))
+                if not qa_key_available:
+                    st.error(f"Configure the {qa_provider} API key in `.env` before asking a question.")
+                else:
+                    try:
+                        qa_pipeline = RAGPipeline(collection_name=project["collection"], model=qa_model,
+                                                  provider=qa_provider.lower(), client=_client,
+                                                  user_id=SS.user["id"])
+                        answer = qa_pipeline.answer(onboarding_question.strip(), top_k=6, search_mode="hybrid", feature="onboarding")
+                        st.session_state["onboard_answer"] = {"collection": project["collection"], "result": answer}
+                    except Exception as exc:
+                        st.error(f"Repository question failed: {exc}")
+            saved_answer = st.session_state.get("onboard_answer")
+            if saved_answer and saved_answer["collection"] == project["collection"]:
+                st.markdown(saved_answer["result"].get("answer", ""))
+                for source in saved_answer["result"].get("sources", []):
+                    with st.expander(f"{source.get('file_path', 'unknown')}:{source.get('start_line', '?')}-{source.get('end_line', '?')} · {source.get('name', '')}"):
+                        st.code(source.get("content", ""), language=Path(source.get("file_path", "")).suffix.lstrip(".") or "text")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GIT REPOSITORY COMPARISON
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "Compare":
+    from comparison.service import compare_revisions, list_refs
+
+    st.markdown("## Repository Comparison")
+    st.caption("Compare Git branches, tags, commits, or other resolvable revisions without checking out either tree.")
+    projects = []
+    for project_item in H.get("projects", []):
+        candidate = Path(project_item.get("repository_path") or project_item.get("repo", ""))
+        if not candidate.is_dir():
+            repo_name = Path(project_item.get("repo", "").rstrip("/")).name.removesuffix(".git")
+            fallback = PROJECT_ROOT / "data" / "repositories" / repo_name
+            candidate = fallback if fallback.is_dir() else candidate
+        if candidate.is_dir():
+            projects.append((project_item, candidate.resolve()))
+
+    if not projects:
+        st.info("Index or open a local Git repository first. This comparison view uses the checked-out repository's Git object database.")
+    else:
+        project_labels = {f"{item['repo']} · {item['collection']}": (item, root) for item, root in projects}
+        selected_project = st.selectbox("Repository", list(project_labels), key="compare_project")
+        project, repo_root = project_labels[selected_project]
+        try:
+            refs = list_refs(repo_root)
+        except Exception as exc:
+            refs = []
+            st.error(f"Could not read Git references: {exc}")
+        if not refs:
+            st.info("No Git branches, tags, or commits were found for this repository.")
+        else:
+            st.caption("Available references: " + ", ".join(refs[:40]) + (" …" if len(refs) > 40 else ""))
+            ref_cols = st.columns(2)
+            with ref_cols[0]:
+                base_ref = st.text_input("Base branch, tag, or commit", value="HEAD~1", key="compare_base_ref")
+            with ref_cols[1]:
+                target_ref = st.text_input("Target branch, tag, or commit", value="HEAD", key="compare_target_ref")
+            max_files = st.slider("Maximum changed files to inspect", 100, 3000, 1000, step=100, key="compare_max_files")
+            if st.button("Compare revisions", type="primary", key="compare_submit"):
+                if not base_ref.strip() or not target_ref.strip():
+                    st.warning("Provide both Git references.")
+                else:
+                    with st.spinner("Reading changed Git blobs and analyzing component metadata..."):
+                        try:
+                            comparison = compare_revisions(repo_root, base_ref.strip(), target_ref.strip(), max_files=max_files)
+                            st.session_state["comparison_report"] = {
+                                "collection": project["collection"],
+                                "base_ref": base_ref.strip(),
+                                "target_ref": target_ref.strip(),
+                                "report": comparison,
+                            }
+                        except Exception as exc:
+                            st.error(f"Revision comparison failed: {exc}")
+
+            saved_comparison = st.session_state.get("comparison_report")
+            report = (saved_comparison["report"] if saved_comparison
+                      and saved_comparison["collection"] == project["collection"]
+                      and saved_comparison["base_ref"] == base_ref.strip()
+                      and saved_comparison["target_ref"] == target_ref.strip() else None)
+            if report:
+                st.markdown(f"**{report['base']['name']}** `{report['base']['commit'][:12]}` → **{report['target']['name']}** `{report['target']['commit'][:12]}`")
+                summary_cols = st.columns(4)
+                summary_cols[0].metric("Changed files", report["total_changed_files"])
+                summary_cols[1].metric("Added", report["file_counts"].get("A", 0))
+                summary_cols[2].metric("Removed", report["file_counts"].get("D", 0))
+                summary_cols[3].metric("Modified", report["file_counts"].get("M", 0))
+                if report["files_truncated"]:
+                    st.warning(f"Showing the first {len(report['files'])} changed files for responsiveness; {report['total_changed_files']} changed in total.")
+                if report["skipped_large_or_binary_files"]:
+                    st.warning(f"Skipped {len(report['skipped_large_or_binary_files'])} large or non-text file(s) during component analysis.")
+                if report["parse_errors"]:
+                    with st.expander(f"Python files that could not be analyzed ({len(report['parse_errors'])})"):
+                        st.dataframe(report["parse_errors"], use_container_width=True, hide_index=True)
+
+                st.markdown("### Impact summaries")
+                for impact in report["impact_summaries"]:
+                    st.markdown(f"- {impact}")
+
+                tab_arch, tab_symbols, tab_deps, tab_config, tab_files = st.tabs(
+                    ["Architecture & APIs", "Functions & classes", "Dependencies", "Configuration", "Changed files"]
+                )
+                with tab_arch:
+                    st.markdown("**Modules added / removed**")
+                    st.dataframe([{"change": "added", "module": path} for path in report["architecture"]["modules_added"]]
+                                 + [{"change": "removed", "module": path} for path in report["architecture"]["modules_removed"]],
+                                 use_container_width=True, hide_index=True)
+                    st.markdown("**API routes**")
+                    st.dataframe([{"change": "added", "file": path, "method": method, "route": route}
+                                  for path, method, route in report["apis"]["added"]]
+                                 + [{"change": "removed", "file": path, "method": method, "route": route}
+                                    for path, method, route in report["apis"]["removed"]],
+                                 use_container_width=True, hide_index=True)
+                    st.markdown("**Module import edges changed**")
+                    st.dataframe([{"change": "added", "file": path, "imports": module}
+                                  for path, module in report["architecture"]["imports_added"]]
+                                 + [{"change": "removed", "file": path, "imports": module}
+                                    for path, module in report["architecture"]["imports_removed"]],
+                                 use_container_width=True, hide_index=True)
+                with tab_symbols:
+                    symbols = report["symbols"]
+                    symbol_rows = ([{"change": "added", **item} for item in symbols["added"]]
+                                   + [{"change": "removed", **item} for item in symbols["removed"]]
+                                   + [{"change": "modified", **item} for item in symbols["modified"]])
+                    st.dataframe(symbol_rows, use_container_width=True, hide_index=True)
+                with tab_deps:
+                    dependencies = report["dependencies"]
+                    dependency_rows = ([{"change": "added", **item} for item in dependencies["added"]]
+                                       + [{"change": "removed", **item} for item in dependencies["removed"]]
+                                       + [{"change": "updated", **item} for item in dependencies["updated"]])
+                    st.caption("Dependency names and declared version constraints are read from changed manifests; lockfile resolution is not inferred.")
+                    st.dataframe(dependency_rows, use_container_width=True, hide_index=True)
+                with tab_config:
+                    config = report["configuration"]
+                    config_rows = ([{"change": "added", "path": path, "key": key} for path, key in config["keys_added"]]
+                                   + [{"change": "removed", "path": path, "key": key} for path, key in config["keys_removed"]]
+                                   + [{"change": "updated", "path": path, "key": key} for path, key in config["keys_updated"]])
+                    st.caption("Configuration values are not displayed; only key names and change categories are shown.")
+                    st.dataframe(config_rows, use_container_width=True, hide_index=True)
+                with tab_files:
+                    st.dataframe(report["files"], use_container_width=True, hide_index=True)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AI DEBUGGING ASSISTANT
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "Debug":
+    st.markdown("## AI Debugging Assistant")
+    st.caption("Submit a failure to retrieve repository evidence, compare likely causes, and preview an evidence-backed patch. Confidence values are model estimates.")
+    if not SS.collection:
+        st.info("Mount one of your indexed repositories from the sidebar before debugging.")
+    else:
+        with st.form("debug_assistant_form"):
+            error_text = st.text_area("Error or stack trace", height=190,
+                                      placeholder="Paste an exception, stack trace, or failing test output.")
+            failing_test = st.text_area("Failing test (optional)", height=100,
+                                        placeholder="Test name, assertion, expected and actual values...")
+            debug_context = st.text_area("Additional context (optional)", height=80,
+                                         placeholder="Recent changes, environment, inputs, or reproduction steps...")
+            dcol1, dcol2, dcol3 = st.columns([1, 1, 1])
+            with dcol1:
+                debug_provider = st.selectbox("AI model", ["Gemini", "Groq"], key="debug_provider")
+            debug_models = GEMINI_MODELS if debug_provider == "Gemini" else GROQ_MODELS
+            debug_default = os.getenv("GEMINI_MODEL", GEMINI_MODELS[0]) if debug_provider == "Gemini" else os.getenv("GROQ_MODEL", GROQ_MODELS[0])
+            with dcol2:
+                debug_model = st.selectbox("Model", debug_models,
+                                           index=debug_models.index(debug_default) if debug_default in debug_models else 0,
+                                           key="debug_model")
+            with dcol3:
+                debug_top_k = st.slider("Evidence snippets", 3, 15, 8, key="debug_top_k")
+            debug_submit = st.form_submit_button("Trace failure and propose fix", type="primary", use_container_width=True)
+
+        if debug_submit:
+            key_available = bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")) if debug_provider == "Gemini" else bool(os.getenv("GROQ_API_KEY"))
+            if not (error_text.strip() or failing_test.strip()):
+                st.warning("Paste an error, stack trace, or failing test to continue.")
+            elif not key_available:
+                st.error(f"Configure the {debug_provider} API key in `.env` before requesting an analysis.")
+            else:
+                with st.spinner("Retrieving repository evidence and analyzing probable causes..."):
+                    try:
+                        pipeline = RAGPipeline(collection_name=SS.collection, model=debug_model,
+                                               provider=debug_provider.lower(), client=_client,
+                                               user_id=SS.user["id"])
+                        report = pipeline.debug(error_text, failing_test, debug_context, int(debug_top_k))
+                        st.session_state["debug_report"] = {"collection": SS.collection, "report": report}
+                    except Exception as exc:
+                        st.error(f"Debug analysis failed: {exc}")
+
+        stored_debug = st.session_state.get("debug_report")
+        report = stored_debug["report"] if stored_debug and stored_debug["collection"] == SS.collection else None
+        if report:
+            st.markdown("### Analysis")
+            st.write(report.get("summary") or "No summary was returned.")
+            if report.get("probable_causes"):
+                st.markdown("### Probable root causes")
+                for index, cause in enumerate(report["probable_causes"], start=1):
+                    with st.container(border=True):
+                        st.markdown(f"**{index}. {cause.get('cause', 'Possible cause')}**")
+                        confidence = cause.get("confidence")
+                        if confidence is not None:
+                            st.caption(f"Model confidence estimate: {confidence:.0%}")
+                            st.progress(confidence)
+                        st.write(cause.get("explanation", ""))
+                        if cause.get("evidence"):
+                            st.caption("Evidence: " + ", ".join(cause["evidence"]))
+            if report.get("alternatives"):
+                st.markdown("### Alternative explanations")
+                for alternative in report["alternatives"]:
+                    confidence = alternative.get("confidence")
+                    confidence_text = f" · {confidence:.0%} model estimate" if confidence is not None else ""
+                    st.markdown(f"- **{alternative.get('cause', 'Alternative')}**{confidence_text}: {alternative.get('explanation', '')} "
+                                f"(evidence: {', '.join(alternative.get('evidence', [])) or 'none'})")
+            st.caption("Confidence is generated by the model and is not a calibrated probability. Verify the evidence and run the failing test before relying on a diagnosis.")
+
+            st.markdown("### Retrieved repository evidence")
+            for source in report.get("sources", []):
+                with st.expander(f"[{source['id']}] {source['file_path']}:{source['start_line']}-{source['end_line']} · {source.get('name', '')}"):
+                    st.code(source.get("content", ""), language=Path(source["file_path"]).suffix.lstrip(".") or "text")
+
+            st.markdown("### Proposed patch previews")
+            st.caption("Preview only. CodeLens does not apply or write these changes.")
+            if not report.get("patches"):
+                st.info("No patch could be grounded in an exact retrieved source excerpt.")
+            for patch in report.get("patches", []):
+                st.markdown(f"**{patch['file_path']}** — {patch.get('rationale', '')}")
+                st.caption("Evidence: " + ", ".join(patch.get("evidence", [])))
+                st.code(patch.get("diff", ""), language="diff")
+            if report.get("rejected_patches"):
+                st.caption(f"{len(report['rejected_patches'])} proposed patch(es) were omitted because they did not match retrieved code and valid evidence.")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# RANKED REPOSITORY CODE SEARCH
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "Search":
+    import time
+
+    st.markdown("## Repository Code Search")
+    st.caption("Search indexed code semantically, by keywords, with hybrid ranking, or by exact function/class symbol.")
+    if not SS.collection:
+        st.info("Mount one of your indexed repositories from the sidebar to search its code.")
+    else:
+        mode_label = st.selectbox("Search mode", ["Hybrid", "Semantic", "Keyword", "Exact symbol"], key="repo_search_mode")
+        mode_value = {"Hybrid": "hybrid", "Semantic": "semantic", "Keyword": "keyword", "Exact symbol": "exact_symbol"}[mode_label]
+        query = st.text_input("Natural-language query or exact symbol", placeholder="e.g. validate_token or where are retries handled?", key="repo_search_query")
+        with st.expander("Search filters", expanded=False):
+            filter_cols = st.columns(2)
+            with filter_cols[0]:
+                file_type = st.selectbox("File type", ["All", ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".go", ".rs", ".md", ".json"], key="repo_search_file_type")
+                language_filter = st.text_input("Language", placeholder="python", key="repo_search_language")
+                directory_filter = st.text_input("Directory prefix", placeholder="src/services", key="repo_search_directory")
+            with filter_cols[1]:
+                symbol_filter = st.text_input("Exact symbol filter", placeholder="function or class name", key="repo_search_symbol")
+                path_filter = st.text_input("Exact file path", placeholder="src/auth/service.py", key="repo_search_path")
+                result_count = st.slider("Number of results", 1, 20, 8, key="repo_search_count")
+        filters = {
+            "file_type": None if file_type == "All" else file_type,
+            "language": language_filter.strip() or None,
+            "directory": directory_filter.strip().strip("/\\") or None,
+            "symbol": symbol_filter.strip() or None,
+            "file_path": path_filter.strip() or None,
+        }
+        if st.button("Search repository", type="primary", key="repo_search_submit") and query.strip():
+            try:
+                from retrieval.retriever import CodeRetriever
+                started = time.perf_counter()
+                retriever = CodeRetriever(collection_name=SS.collection, client=_client, embedder=_embedder)
+                results = retriever.retrieve(query.strip(), top_k=result_count, mode=mode_value, filters=filters)
+                st.session_state["repo_search_results"] = {
+                    "collection": SS.collection, "query": query.strip(), "mode": mode_label,
+                    "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
+                    "results": [{"score": result.score, **(result.payload or {})} for result in results],
+                }
+            except Exception as exc:
+                st.error(f"Repository search failed: {exc}")
+
+        result_set = st.session_state.get("repo_search_results")
+        if result_set and result_set["collection"] == SS.collection:
+            st.caption(f"{len(result_set['results'])} ranked results · {result_set['mode']} search · {result_set['elapsed_ms']} ms")
+            if not result_set["results"]:
+                st.info("No matching snippets. Try a broader query or remove one of the filters.")
+            for rank, result in enumerate(result_set["results"], start=1):
+                file_path = result.get("file_path", "unknown")
+                start_line, end_line = result.get("start_line", "?"), result.get("end_line", "?")
+                title = result.get("name") or result.get("type") or "Code result"
+                with st.expander(f"{rank}. {title} · {file_path}:{start_line}-{end_line} · score {result.get('score', 0):.4f}", expanded=(rank == 1)):
+                    st.caption(f"{result.get('language', 'unknown')} · {result.get('type', 'snippet')} · {file_path} · lines {start_line}–{end_line}")
+                    extension = Path(file_path).suffix.lstrip(".") or "text"
+                    st.code(result.get("content", ""), language=extension)
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# REPOSITORY CODE QUALITY DASHBOARD
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "Quality":
+    st.markdown("## Repository Code Quality Dashboard")
+    st.caption("Repository source metrics are deterministic scans. Coverage and lint are measured only when available; maintainability and debt values are explicitly heuristic estimates.")
+    projects = [p for p in H.get("projects", []) if p.get("repository_path") or Path(p.get("repo", "")).is_dir()]
+    if not projects:
+        st.info("Index a local repository first to scan its source files.")
+    else:
+        project_labels = {f"{p['repo']}  ·  {p['collection']}": p for p in projects}
+        project_label = st.selectbox("Repository", list(project_labels), key="quality_project")
+        project = project_labels[project_label]
+        project_root = Path(project.get("repository_path") or project["repo"]).resolve()
+        if not project_root.is_dir():
+            st.error("The indexed repository source directory is not available on this device.")
+        else:
+            run_scan = st.button("Scan repository", type="primary", key="quality_scan")
+            if run_scan:
+                with st.spinner("Measuring source metrics and checking available quality reports..."):
+                    try:
+                        st.session_state["quality_report"] = {
+                            "collection": project["collection"],
+                            "report": scan_repository(project_root, run_lint=True),
+                        }
+                    except Exception as exc:
+                        st.error(f"Repository scan failed: {exc}")
+
+            scanned = st.session_state.get("quality_report")
+            report = scanned["report"] if scanned and scanned["collection"] == project["collection"] else None
+            if report:
+                st.markdown("### Measured metrics")
+                metric_cols = st.columns(5)
+                measured = [
+                    ("Python files", report["files_scanned"]),
+                    ("Source lines", report["total_lines"]),
+                    ("Functions", report["total_functions"]),
+                    ("Avg. complexity", report["average_complexity"]),
+                    ("Max complexity", report["maximum_complexity"]),
+                ]
+                for column, (label, value) in zip(metric_cols, measured):
+                    column.metric(label, value)
+                measured_cols = st.columns(4)
+                coverage = report["coverage"]
+                measured_cols[0].metric("Line coverage", f"{coverage['percent']}%" if coverage["available"] else "Unavailable")
+                lint = report["lint"]
+                measured_cols[1].metric("Ruff diagnostics", lint["count"] if lint["available"] else "Unavailable")
+                measured_cols[2].metric("Duplicate function bodies", report["duplicate_occurrences"])
+                measured_cols[3].metric("Parse errors", len(report["parse_errors"]))
+                if not coverage["available"]:
+                    st.caption("Coverage is not measured: no valid coverage.xml was found at the repository root.")
+                if not lint["available"]:
+                    st.caption("Lint is not measured: Ruff is unavailable or its scan did not complete.")
+
+                st.markdown("### Estimated indicators")
+                estimate_cols = st.columns(2)
+                estimate_cols[0].metric("Maintainability proxy", f"{report['estimated_maintainability']}/100" if report["estimated_maintainability"] is not None else "Unavailable")
+                estimate_cols[1].metric("Technical debt planning estimate", f"{report['estimated_debt_minutes']} min")
+                st.caption("The maintainability proxy is a local heuristic based on complexity, file length, and duplicate functions; it is not a standard Maintainability Index. Debt minutes use fixed remediation weights and are not measured effort.")
+
+                st.markdown("### File-level metrics")
+                st.dataframe(report["files"], use_container_width=True, hide_index=True,
+                             column_config={
+                                 "average_complexity": st.column_config.NumberColumn("Avg complexity", format="%.2f"),
+                                 "max_complexity": st.column_config.NumberColumn("Max complexity"),
+                                 "comment_percent": st.column_config.NumberColumn("Comment lines %", format="%.1f"),
+                                 "coverage_percent": st.column_config.NumberColumn("Coverage %", format="%.1f"),
+                                 "lint_diagnostics": st.column_config.NumberColumn("Lint diagnostics"),
+                                 "estimated_maintainability": st.column_config.NumberColumn("Estimated maintainability", format="%d / 100"),
+                             })
+                if report["parse_errors"]:
+                    with st.expander(f"Files that could not be parsed ({len(report['parse_errors'])})"):
+                        st.dataframe(report["parse_errors"], use_container_width=True, hide_index=True)
+                if lint["diagnostics"]:
+                    with st.expander(f"Ruff diagnostics ({lint['count']})"):
+                        st.dataframe([{"file": item.get("filename"), "line": item.get("location", {}).get("row"),
+                                       "code": item.get("code"), "message": item.get("message")}
+                                      for item in lint["diagnostics"]], use_container_width=True, hide_index=True)
+                st.markdown("### Improvement suggestions")
+                for suggestion in report["suggestions"]:
+                    st.markdown(f"- {suggestion}")
+
+                H.setdefault("quality_snapshots", {})
+                snapshots = H["quality_snapshots"].get(project["collection"], [])
+                if st.button("Save trend snapshot", key="quality_snapshot"):
+                    snapshots.append({
+                        "scanned_at": report["scanned_at"],
+                        "files_scanned": report["files_scanned"],
+                        "total_lines": report["total_lines"],
+                        "total_functions": report["total_functions"],
+                        "average_complexity": report["average_complexity"],
+                        "maximum_complexity": report["maximum_complexity"],
+                        "duplicate_occurrences": report["duplicate_occurrences"],
+                        "coverage_percent": report["coverage"]["percent"],
+                        "lint_diagnostics": report["lint_diagnostics"],
+                        "estimated_maintainability": report["estimated_maintainability"],
+                        "estimated_debt_minutes": report["estimated_debt_minutes"],
+                    })
+                    H["quality_snapshots"][project["collection"]] = snapshots[-30:]
+                    save_history(H)
+                    st.success("Quality snapshot saved to this account's repository history.")
+                    st.rerun()
+
+            H.setdefault("quality_snapshots", {})
+            snapshots = H["quality_snapshots"].get(project["collection"], [])
+            if snapshots:
+                st.markdown("### Scan trends")
+                st.caption("Trends show saved snapshots; scan the repository and save a snapshot after each review.")
+                st.dataframe(snapshots, use_container_width=True, hide_index=True)
+                if len(snapshots) > 1:
+                    import pandas as pd
+                    trend = pd.DataFrame(snapshots)
+                    trend["scanned_at"] = pd.to_datetime(trend["scanned_at"], errors="coerce")
+                    trend = trend.dropna(subset=["scanned_at"]).set_index("scanned_at")
+                    st.markdown("**Measured complexity and duplication**")
+                    st.line_chart(trend[["average_complexity", "duplicate_occurrences"]])
+                    st.markdown("**Estimated maintainability proxy**")
+                    st.line_chart(trend[["estimated_maintainability"]])
+                    st.markdown("**Estimated technical debt planning time**")
+                    st.line_chart(trend[["estimated_debt_minutes"]])
+                    if trend["coverage_percent"].notna().any():
+                        st.markdown("**Measured test coverage**")
+                        st.line_chart(trend[["coverage_percent"]])
+                    if trend["lint_diagnostics"].notna().any():
+                        st.markdown("**Measured lint diagnostics**")
+                        st.line_chart(trend[["lint_diagnostics"]])
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# REPOSITORY HEALTH MONITORING
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "Health":
+    from repository_health.service import scan_repository_health
+
+    st.markdown("## Repository Health Monitoring")
+    st.caption("Run on demand. Source and quality checks are deterministic; registry checks and test execution are opt-in.")
+    projects = []
+    for project_item in H.get("projects", []):
+        candidate = Path(project_item.get("repository_path") or project_item.get("repo", ""))
+        if not candidate.is_dir():
+            repo_name = Path(project_item.get("repo", "").rstrip("/")).name.removesuffix(".git")
+            fallback = PROJECT_ROOT / "data" / "repositories" / repo_name
+            candidate = fallback if fallback.is_dir() else candidate
+        if candidate.is_dir():
+            projects.append((project_item, candidate.resolve()))
+
+    if not projects:
+        st.info("Index a repository first to monitor its health.")
+    else:
+        labels = {f"{item['repo']} · {item['collection']}": (item, root) for item, root in projects}
+        selected = st.selectbox("Repository", list(labels), key="health_project")
+        project, repo_root = labels[selected]
+        H.setdefault("health_reports", {})
+        H.setdefault("health_dependency_state", {})
+        H.setdefault("quality_snapshots", {})
+        history = H["health_reports"].get(project["collection"], [])
+        options = st.columns(2)
+        with options[0]:
+            check_registries = st.checkbox("Check package registries for outdated packages and advisories", value=False,
+                                           help="May contact npm and Python package audit services. Runs only when selected.", key="health_registry_checks")
+        with options[1]:
+            run_tests = st.checkbox("Run pytest during this scan", value=False,
+                                    help="Executes this repository's pytest suite. Results are not written into the repository.", key="health_run_tests")
+
+        if st.button("Run health scan", type="primary", key="health_scan"):
+            try:
+                with st.spinner("Checking dependency manifests, source health, indexing status, and available test reports..."):
+                    try:
+                        collections = set(QdrantStore(collection_name=project["collection"], client=_client).list_collections())
+                    except Exception:
+                        collections = set()
+                    previous_state = H["health_dependency_state"].get(project["collection"])
+                    report = scan_repository_health(
+                        repo_root, project,
+                        previous={"dependency_state": previous_state} if previous_state else None,
+                        check_registries=check_registries, run_tests=run_tests,
+                        qdrant_collections=collections,
+                        quality_snapshots=H["quality_snapshots"].get(project["collection"], []),
+                    )
+                H["health_dependency_state"][project["collection"]] = report.pop("dependency_state")
+                history.append(report)
+                H["health_reports"][project["collection"]] = history[-30:]
+                save_history(H)
+                st.success("Health report saved to this account's repository history.")
+            except Exception as exc:
+                st.error(f"Health scan failed: {exc}")
+
+        reports = H["health_reports"].get(project["collection"], [])
+        if reports:
+            report = reports[-1]
+            st.caption(f"Latest report · {report['scanned_at']} · {len(reports)} report(s) retained")
+            cols = st.columns(5)
+            cols[0].metric("Index", report["indexing"]["status"])
+            cols[1].metric("Test suite", report["tests"]["status"])
+            cols[2].metric("Security findings", len(report["security"]["findings"]))
+            cols[3].metric("Outdated packages", len(report["outdated"]["packages"]))
+            cols[4].metric("Dependency changes", sum(len(report["dependency_changes"][key]) for key in ("added", "removed", "changed")))
+
+            st.markdown("### Repository summary")
+            st.write(f"Measured source quality: {report['quality']['files_scanned']} Python files, average complexity {report['quality']['average_complexity']}, maximum complexity {report['quality']['maximum_complexity']}, and {report['quality']['duplicate_occurrences']} duplicated function bodies.")
+            st.caption(f"Coverage: {report['quality']['coverage_percent'] if report['quality']['coverage_percent'] is not None else 'unavailable'}% · Maintainability {report['quality']['estimated_maintainability'] if report['quality']['estimated_maintainability'] is not None else 'unavailable'} and debt minutes are estimates. Lint is not rerun by this scan.")
+            st.markdown("### Improvement suggestions")
+            for suggestion in report["suggestions"]:
+                st.markdown(f"- {suggestion}")
+
+            st.markdown("### Dependency changes")
+            changes = report["dependency_changes"]
+            if not changes.get("baseline"):
+                st.caption("This first report establishes the dependency baseline; later scans will show additions, removals, and specification changes.")
+            if changes["manifest_changes"]:
+                st.dataframe(changes["manifest_changes"], use_container_width=True, hide_index=True)
+            dependency_rows = []
+            for kind in ("added", "removed"):
+                dependency_rows.extend({"change": kind, **item} for item in changes[kind])
+            dependency_rows.extend({"change": "specification updated", **item} for item in changes["changed"])
+            if dependency_rows:
+                st.dataframe(dependency_rows, use_container_width=True, hide_index=True)
+            elif changes.get("baseline") and not changes["manifest_changes"]:
+                st.caption("No dependency changes detected since the previous saved health scan.")
+
+            security = report["security"]
+            st.markdown(f"### Security findings · {security['status']}")
+            if security.get("detail"):
+                st.caption(security["detail"])
+            if security["findings"]:
+                st.dataframe(security["findings"], use_container_width=True, hide_index=True)
+            elif security["status"] == "completed":
+                st.success("No advisories were reported by the completed audits.")
+            elif security["status"] == "not requested":
+                st.caption("Select registry checks when scanning to run available security audits.")
+
+            outdated = report["outdated"]
+            st.markdown(f"### Outdated packages · {outdated['status']}")
+            if outdated.get("detail"):
+                st.caption(outdated["detail"])
+            if outdated["packages"]:
+                st.dataframe(outdated["packages"], use_container_width=True, hide_index=True)
+
+            st.markdown("### Test status")
+            test_result = report["tests"]
+            st.write(f"**{test_result['status']}** · passed {test_result['passed'] if test_result['passed'] is not None else '—'} · failed {test_result['failed'] if test_result['failed'] is not None else '—'} · skipped {test_result['skipped'] if test_result['skipped'] is not None else '—'}")
+            if test_result.get("source"):
+                st.caption(f"Source: {test_result['source']}. {test_result.get('detail', '')}")
+
+            st.markdown("### Indexing status")
+            st.write(f"**{report['indexing']['status']}** · indexed {report['indexing'].get('files')} files and {report['indexing'].get('chunks')} chunks; current scan sees {report['indexing'].get('source_files')} relevant files.")
+
+            quality_history = report.get("quality_history", [])
+            if quality_history:
+                st.markdown("### Code quality trends")
+                st.dataframe(quality_history, use_container_width=True, hide_index=True)
+                if len(quality_history) > 1:
+                    import pandas as pd
+                    trend = pd.DataFrame(quality_history)
+                    trend["scanned_at"] = pd.to_datetime(trend["scanned_at"], errors="coerce")
+                    trend = trend.dropna(subset=["scanned_at"]).set_index("scanned_at")
+                    fields = [name for name in ("average_complexity", "duplicate_occurrences", "coverage_percent", "estimated_maintainability") if name in trend and trend[name].notna().any()]
+                    if fields:
+                        st.line_chart(trend[fields])
+                st.caption("Quality trend data comes from saved scans in the Repository Quality page.")
+
+            st.markdown("### Historical health reports")
+            historical = [{"scanned_at": item["scanned_at"], "index": item["indexing"]["status"],
+                           "tests": item["tests"]["status"], "security findings": len(item["security"]["findings"]),
+                           "outdated packages": len(item["outdated"]["packages"]),
+                           "dependency changes": sum(len(item["dependency_changes"][key]) for key in ("added", "removed", "changed"))}
+                          for item in reversed(reports)]
+            st.dataframe(historical, use_container_width=True, hide_index=True)
+            report_choices = list(range(len(reports) - 1, -1, -1))
+            selected_report_index = st.selectbox(
+                "Inspect saved report", report_choices,
+                format_func=lambda index: reports[index]["scanned_at"], key="health_history_report",
+            )
+            with st.expander("Saved report details"):
+                st.json(reports[selected_report_index])
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SUBSCRIPTION USAGE AND PLANS
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "Usage & Plans":
+    from subscription.billing import load_billing_adapter
+    from subscription.plans import PLANS
+
+    st.markdown("## Usage & Plans")
+    st.caption("Usage is metered per account. Quotas are checked by shared server-side services before AI requests and repository indexing.")
+    current_user = SS.user
+    for project in H.get("projects", []):
+        project_path = Path(project.get("repository_path") or "")
+        source_bytes = project.get("storage_bytes") or measure_repository_source_bytes(project_path)
+        sync_repository_usage(current_user["id"], project["collection"], source_bytes)
+    summary = usage_summary(current_user["id"])
+    plan = summary["plan"]
+    st.markdown(f"### Current plan: {plan['name']}")
+    usage_cols = st.columns(4)
+    usage_cols[0].metric("AI tokens this month", f"{summary['tokens']:,} / {plan['monthly_tokens']:,}")
+    usage_cols[1].metric("AI requests today", f"{summary['daily_requests']:,} / {plan['daily_ai_requests']:,}")
+    usage_cols[2].metric("Repositories", f"{summary['repositories']} / {plan['max_repositories']}")
+    usage_cols[3].metric("Indexed source storage", f"{summary['storage_bytes'] / (1024 * 1024):.1f} / {plan['storage_bytes'] / (1024 * 1024):.0f} MiB")
+    st.progress(min(1.0, summary["tokens"] / plan["monthly_tokens"]))
+    st.caption(f"Token accounting for {summary['month']} · input {summary['input_tokens']:,} · output {summary['output_tokens']:,}. Repository storage measures supported indexed source files and excludes model/vector overhead.")
+    if summary["token_sources"]:
+        st.caption("Token counts: " + " · ".join(f"{item['token_source']} {item['tokens']:,} ({item['requests']} requests)" for item in summary["token_sources"]))
+
+    st.markdown("### Usage by feature")
+    if summary["feature_usage"]:
+        st.dataframe(summary["feature_usage"], use_container_width=True, hide_index=True)
+    else:
+        st.caption("No AI requests have been metered this month.")
+    if summary["repository_usage"]:
+        st.markdown("### Repository storage")
+        st.dataframe([{"collection": item["collection"], "indexed source MiB": round(item["source_bytes"] / (1024 * 1024), 2),
+                       "last indexed": item["updated_at"]} for item in summary["repository_usage"]],
+                     use_container_width=True, hide_index=True)
+
+    st.markdown("### Plan configuration")
+    plan_rows = []
+    for key, config in PLANS.items():
+        plan_rows.append({
+            "plan": config["name"], "AI tokens / month": f"{config['monthly_tokens']:,}",
+            "AI requests / day": f"{config['daily_ai_requests']:,}",
+            "repositories": config["max_repositories"],
+            "source storage": f"{config['storage_bytes'] / (1024 * 1024):g} MiB",
+            "max repository": f"{config['max_repository_bytes'] / (1024 * 1024):g} MiB",
+            "features": ", ".join(sorted(config["features"])),
+        })
+    st.dataframe(plan_rows, use_container_width=True, hide_index=True)
+    st.caption("Free includes core Ask/Search, quality, API Explorer, health, and reports. Pro and Team also include AI Debugging, Onboarding, Refactoring, and Repository Comparison. Team has higher individual-account limits; shared seats and collaboration are not enabled here.")
+
+    st.markdown("### Upgrade")
+    target_plan = st.selectbox("Choose a plan", ["pro", "team"], format_func=lambda value: PLANS[value]["name"], key="usage_target_plan")
+    try:
+        billing_adapter = load_billing_adapter()
+        billing_error = None
+    except Exception as exc:
+        billing_adapter, billing_error = None, str(exc)
+    if billing_error:
+        st.error(f"Billing adapter configuration error: {billing_error}")
+    elif not billing_adapter:
+        st.info("Billing is not connected. No payment has been taken; ask your CodeLens administrator to configure a real billing provider.")
+        st.button("Upgrade unavailable", disabled=True, key="usage_upgrade_unavailable")
+    elif st.button(f"Continue to {PLANS[target_plan]['name']} checkout", type="primary", key="usage_upgrade"):
+        try:
+            checkout_url = billing_adapter.create_checkout_url(user_id=current_user["id"], plan=target_plan)
+            if not isinstance(checkout_url, str) or not checkout_url.startswith("https://"):
+                raise ValueError("Billing adapter returned an invalid hosted checkout URL.")
+            st.link_button(f"Open {PLANS[target_plan]['name']} checkout", checkout_url)
+            st.caption("The account plan changes only after the provider confirms payment through its verified webhook integration.")
+        except Exception as exc:
+            st.error(f"Could not create a billing checkout session: {exc}")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# AI CODE REFACTORING WORKSPACE
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "Refactor":
+    st.markdown("## AI Code Refactoring")
+    st.caption("Inspect Python files from your indexed repositories. Suggestions are previewed first and only written after explicit approval.")
+    projects = [p for p in H.get("projects", []) if p.get("repository_path") or Path(p.get("repo", "")).is_dir()]
+    if not projects:
+        st.info("Index a local repository first. Existing remote indexes can be refactored once their checked-out source path is available.")
+    else:
+        project_labels = {f"{p['repo']}  ·  {p['collection']}": p for p in projects}
+        project_label = st.selectbox("Repository", list(project_labels), key="refactor_project")
+        project = project_labels[project_label]
+        project_root = Path(project.get("repository_path") or project["repo"]).resolve()
+        if not project_root.is_dir():
+            st.error("The repository source directory is not available on this device.")
+        else:
+            py_files = []
+            for base, dirs, names in os.walk(project_root):
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in {"venv", ".venv", "__pycache__", "node_modules"}]
+                for name in names:
+                    if name.endswith(".py"):
+                        path = Path(base) / name
+                        try:
+                            if path.stat().st_size <= 1_000_000:
+                                py_files.append(path.relative_to(project_root).as_posix())
+                        except OSError:
+                            pass
+                if len(py_files) >= 1000:
+                    break
+            py_files.sort()
+            if not py_files:
+                st.info("This workflow currently analyzes Python files; none were found in the selected repository.")
+            else:
+                relative_path = st.selectbox("Python file", py_files, key="refactor_file")
+                try:
+                    source_path = scoped_file(project_root, relative_path)
+                    source = source_path.read_text(encoding="utf-8")
+                    analysis = analyze_python(source)
+                except (OSError, UnicodeError, RefactoringError) as exc:
+                    st.error(f"Could not open this source file: {exc}")
+                    analysis = None
+
+                if analysis is not None:
+                    choices = ["Entire file"] + [fn["selection"] for fn in analysis["functions"]]
+                    selected = st.selectbox("Analysis target", choices, key="refactor_target")
+                    selection = None if selected == "Entire file" else selected
+                    fn = next((item for item in analysis["functions"] if item["selection"] == selection), None)
+
+                    if analysis["duplicate_groups"]:
+                        st.warning("Repeated function bodies: " + "; ".join(", ".join(group) for group in analysis["duplicate_groups"]))
+                    if fn:
+                        st.write(f"Static signals for `{fn['name']}`: complexity **{fn['complexity']}**, **{fn['lines']} lines**")
+                        if fn["issues"]:
+                            st.caption(" · ".join(fn["issues"]))
+                        else:
+                            st.caption("No high complexity or long-function signals detected by the static scan.")
+
+                    provider = st.selectbox("AI Review model", ["Gemini", "Groq"], key="refactor_provider")
+                    models = GEMINI_MODELS if provider == "Gemini" else GROQ_MODELS
+                    default_model = os.getenv("GEMINI_MODEL", GEMINI_MODELS[0]) if provider == "Gemini" else os.getenv("GROQ_MODEL", GROQ_MODELS[0])
+                    model = st.selectbox("Model", models, index=models.index(default_model) if default_model in models else 0, key="refactor_model")
+                    pending_key = f"{source_path}:{selection or 'file'}"
+                    analyze_clicked = st.button("Analyze and Suggest Refactor", type="primary", key="refactor_analyze")
+                    if analyze_clicked:
+                        key_available = bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")) if provider == "Gemini" else bool(os.getenv("GROQ_API_KEY"))
+                        if not key_available:
+                            st.error(f"Configure the {provider} API key in `.env` before requesting a refactor.")
+                        else:
+                            try:
+                                from llm.client import LLMClient
+                                client = LLMClient(provider=provider.lower(), model=model, user_id=SS.user["id"])
+                                response = client.generate("Return the requested JSON refactoring proposal.", make_prompt(source, analysis, selection), feature="refactor")
+                                raw = response.strip()
+                                if raw.startswith("```"):
+                                    raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+                                proposal = json.loads(raw[raw.find("{"):raw.rfind("}") + 1])
+                                if not all(key in proposal for key in ("suggested_code", "explanation", "issues", "behavior_notes")):
+                                    raise ValueError("The model response did not include the required proposal fields.")
+                                updated = replace_selection(source, proposal["suggested_code"], analysis, selection)
+                                st.session_state["refactor_pending"] = {
+                                    "key": pending_key, "path": str(source_path), "original": source,
+                                    "updated": updated, "proposal": proposal, "selection": selection,
+                                }
+                            except Exception as exc:
+                                st.error(f"Refactor proposal failed: {exc}")
+
+                    pending = st.session_state.get("refactor_pending")
+                    if pending and pending["key"] == pending_key:
+                        proposal = pending["proposal"]
+                        st.markdown("### Review proposal")
+                        st.write(proposal["explanation"])
+                        st.markdown("**Issues addressed**")
+                        for issue in proposal["issues"]:
+                            st.markdown(f"- {issue}")
+                        if proposal["behavior_notes"]:
+                            st.markdown("**Behavior preservation notes**")
+                            st.write(proposal["behavior_notes"])
+                        before_col, after_col = st.columns(2)
+                        with before_col:
+                            st.markdown("**Before**")
+                            st.code(pending["original"], language="python")
+                        with after_col:
+                            st.markdown("**After**")
+                            st.code(pending["updated"], language="python")
+                        with st.expander("Unified diff preview", expanded=True):
+                            st.code(unified_preview(pending["original"], pending["updated"], relative_path), language="diff")
+                        approval_token = hashlib.sha256((pending["path"] + pending["original"] + pending["updated"]).encode()).hexdigest()[:16]
+                        approved = st.checkbox("I reviewed this preview and approve writing it to the source file", key=f"refactor_approve_{approval_token}")
+                        if st.button("Apply approved refactor", disabled=not approved, key=f"refactor_apply_{approval_token}"):
+                            try:
+                                apply_approved_change(pending["path"], pending["original"], pending["updated"], approved=approved)
+                                del st.session_state["refactor_pending"]
+                                st.success("Refactor applied. Reload the file to review the saved source.")
+                                st.rerun()
+                            except RefactoringError as exc:
+                                st.error(str(exc))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# ENGINEERING REPORT EXPORT
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "Reports":
+    import re
+    from engineering_reports.service import SECTIONS, assemble_report, render_markdown, render_pdf
+
+    st.markdown("## Engineering Report Export")
+    st.caption("Preview a report assembled from saved or current CodeLens analyses. Exporting does not start new scans or LLM requests.")
+    report_projects = [project for project in H.get("projects", [])
+                       if Path(project.get("repository_path") or project.get("repo", "")).is_dir()]
+    if not report_projects:
+        st.info("Index a local repository before exporting an engineering report.")
+    else:
+        report_project_labels = {f"{project['repo']} · {project['collection']}": project for project in report_projects}
+        report_project_label = st.selectbox("Repository", list(report_project_labels), key="engineering_report_project")
+        report_project = report_project_labels[report_project_label]
+        st.caption("Available sections are populated only when a matching analysis was already saved or is open in this session.")
+        selected_sections = st.multiselect("Report sections", SECTIONS, default=list(SECTIONS), key="engineering_report_sections")
+        if st.button("Build report preview", type="primary", key="engineering_report_build"):
+            collection = report_project["collection"]
+            comparison_saved = st.session_state.get("comparison_report")
+            debug_saved = st.session_state.get("debug_report")
+            quality_saved = st.session_state.get("quality_report")
+            api_saved = st.session_state.get("api_explorer_report")
+            pending_refactor = st.session_state.get("refactor_pending")
+            repository_root = Path(report_project.get("repository_path") or report_project["repo"]).resolve()
+            if pending_refactor:
+                try:
+                    if not Path(pending_refactor.get("path", "")).resolve().is_relative_to(repository_root):
+                        pending_refactor = None
+                except (OSError, ValueError):
+                    pending_refactor = None
+            comparison_saved = comparison_saved if comparison_saved and comparison_saved.get("collection") == collection else None
+            debug_saved = debug_saved if debug_saved and debug_saved.get("collection") == collection else None
+            quality_saved = quality_saved if quality_saved and quality_saved.get("collection") == collection else None
+            api_saved = api_saved if api_saved and api_saved.get("collection") == collection else None
+            report_data = assemble_report(
+                report_project, H, selected_sections=selected_sections,
+                quality_result=quality_saved, comparison_result=comparison_saved,
+                debug_result=debug_saved, refactor_result=pending_refactor,
+                api_result=api_saved.get("report") if api_saved else None,
+            )
+            st.session_state["engineering_report_preview"] = {
+                "collection": collection, "report": report_data,
+                "markdown": render_markdown(report_data),
+            }
+
+        preview = st.session_state.get("engineering_report_preview")
+        if preview and preview.get("collection") == report_project["collection"]:
+            st.markdown(f"### Preview · {preview['report']['repository']}")
+            st.caption(f"Generated {preview['report']['generated_at']} · Repository version: {preview['report']['repository_version']}")
+            st.markdown(preview["markdown"])
+            filename = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(report_project["repo"].rstrip("/")).name).strip("-") or "repository"
+            export_col1, export_col2 = st.columns(2)
+            with export_col1:
+                st.download_button("Download Markdown", data=preview["markdown"],
+                                   file_name=f"{filename}-engineering-report.md", mime="text/markdown",
+                                   key="engineering_report_download_md", use_container_width=True)
+            with export_col2:
+                st.download_button("Download PDF", data=render_pdf(preview["markdown"]),
+                                   file_name=f"{filename}-engineering-report.pdf", mime="application/pdf",
+                                   key="engineering_report_download_pdf", use_container_width=True)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1678,34 +2713,34 @@ elif page == "Settings":
         return ""
 
     # ── User Profile and Saved Credentials Bento Card ─────────────────────────
-    st.markdown("<div class='sec-title'>User Profile & Saved Credentials</div>", unsafe_allow_html=True)
+    st.markdown("<div class='sec-title'>User Profile</div>", unsafe_allow_html=True)
     st.markdown("<div class='bento-card' style='margin-bottom: 1.4rem;'>", unsafe_allow_html=True)
 
     prof_u1, prof_u2 = st.columns([1, 1])
     with prof_u1:
         edit_name = st.text_input("Profile Display Name", value=curr_user.get("name", ""), key="edit_prof_name")
-        edit_email = st.text_input("User Email Address", value=curr_user.get("email", ""), key="edit_prof_email")
+        st.text_input("Google Account Email", value=curr_user.get("email", ""), disabled=True, key="edit_prof_email")
     with prof_u2:
         edit_role = st.text_input("Role / Title", value=curr_user.get("role", "Software Engineer"), key="edit_prof_role")
-        saved_status_desc = "Saved locally in data/auth_profile.json" if (AUTH_FILE.exists() and not curr_user.get("is_guest")) else "Temporary Guest Session"
+        saved_status_desc = "Saved to account database" if not curr_user.get("is_guest") else "Temporary Guest Session"
         st.text_input("Profile Storage Status", value=saved_status_desc, disabled=True, key="edit_prof_status")
 
     prof_act1, prof_act2 = st.columns([2.5, 1])
     with prof_act1:
-        if st.button("Update Profile and Save Credentials", key="btn_update_save_prof"):
+        if st.button("Update Profile", key="btn_update_save_prof"):
             curr_user["name"] = edit_name.strip() or curr_user.get("name", "Active User")
-            curr_user["email"] = edit_email.strip() or curr_user.get("email", "user@codelens.ai")
             curr_user["role"] = edit_role.strip() or "Software Engineer"
-            curr_user["remember_me"] = True
-            curr_user["is_guest"] = False
-            save_auth_profile(curr_user)
+            save_profile(curr_user)
             st.session_state.user = curr_user
-            st.success("User profile and login details saved to data/auth_profile.json successfully.")
+            st.success("User profile saved.")
             st.rerun()
     with prof_act2:
         if st.button("Sign Out of Profile", key="btn_settings_signout", type="secondary"):
+            if curr_user.get("provider") == "google":
+                st.logout()
             st.session_state.authenticated = False
             st.session_state.user = None
+            st.session_state.clear()
             st.rerun()
 
     st.markdown("</div>", unsafe_allow_html=True)

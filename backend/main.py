@@ -8,6 +8,7 @@ from ingestion.pipeline import IngestionPipeline
 from ingestion.indexer import RepositoryIndexer, sanitize_collection_name
 from retrieval.rag_pipeline import RAGPipeline
 from vector_store.qdrant_store import QdrantStore
+from subscription.service import FeatureUnavailable, QuotaExceeded
 
 load_dotenv()
 
@@ -80,7 +81,7 @@ def index_repository(request: RepositoryIndexRequest):
         else:
             collection_name = sanitize_collection_name(request.collection_name)
 
-        indexer = RepositoryIndexer(collection_name=collection_name)
+        indexer = RepositoryIndexer(collection_name=collection_name, user_id="api")
         result = indexer.index_repository(
             repo_url_or_path=request.repo_url_or_path,
             recreate_collection=request.recreate
@@ -90,6 +91,10 @@ def index_repository(request: RepositoryIndexRequest):
             "collection_name": collection_name,
             **result
         }
+    except QuotaExceeded as e:
+        raise HTTPException(status_code=429, detail=str(e))
+    except FeatureUnavailable as e:
+        raise HTTPException(status_code=403, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -105,5 +110,9 @@ def query_codebase(request: QueryRequest):
         )
         result = rag.answer(question=request.question, top_k=request.top_k)
         return result
+    except QuotaExceeded as e:
+        raise HTTPException(status_code=429, detail=str(e))
+    except FeatureUnavailable as e:
+        raise HTTPException(status_code=403, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
